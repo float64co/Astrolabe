@@ -22,10 +22,15 @@ Without pipx, link the launcher into a directory that is already on your PATH:
 
 The link points at the project folder, so moving or deleting the folder breaks it.
 
-Use it:
+## Use
+
+With no arguments, `astrolabe` opens the TUI. If the first argument is not a
+command but is a domain (with a dot), IP address or AS number, the TUI opens on
+it, so `astrolabe example.com` is short for `astrolabe tui example.com`. Options
+such as `--refresh` can go before it.
 
     astrolabe                      # interactive TUI; press ? for keys
-    astrolabe tui example.com      # the TUI, starting at a target
+    astrolabe example.com          # the TUI, starting at a domain, IP or AS number
     astrolabe look 1.1.1.1         # also: a domain, or AS13335
     astrolabe subdomains example.com
 

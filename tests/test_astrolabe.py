@@ -93,6 +93,18 @@ class CommandLine(unittest.TestCase):
         self.assertIsNone(run.call_args.args[1])
 
 
+    def test_bare_target_opens_the_tui(self):
+        for word, node in (("example.com", ("domain", "example.com")),
+                           ("1.1.1.1", ("ip", "1.1.1.1")), ("AS13335", ("asn", "13335"))):
+            with mock.patch("astrolabe.tui.run") as run:
+                self.assertEqual(cli.main(["--db", ":memory:", word]), 0)
+            self.assertEqual(run.call_args.args[1], node)
+
+    def test_commands_and_typos_are_left_alone(self):
+        for argv in (["look", "example.com"], ["lok"], ["--db", "a.db", "zones"]):
+            self.assertEqual(cli.with_implied_tui(argv), argv)
+
+
 class Parsing(unittest.TestCase):
     def test_pointer_loop_rejected(self):
         with self.assertRaises(dns.DNSError):

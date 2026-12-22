@@ -21,7 +21,17 @@ def show(page):
 
 def parser():
     p = argparse.ArgumentParser(prog="astrolabe", description="An atlas of the internet.",
-                                epilog="By Luke Brooks. MIT License.")
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="""\
+With no arguments, astrolabe opens the TUI. If the first argument is not a
+command but is a domain (with a dot), IP address or AS number, the TUI opens
+on it:
+
+  astrolabe example.com
+  astrolabe 1.1.1.1
+  astrolabe AS13335
+
+By Luke Brooks. MIT License.""")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--db", help="database file (default: ~/.local/share/astrolabe)")
     p.add_argument("--refresh", action="store_true", help="ignore cached responses")
@@ -46,6 +56,27 @@ def parser():
     d.add_argument("new", type=int)
     sub.add_parser("tui", help="interactive explorer").add_argument("target", nargs="?")
     return p
+
+
+def is_target(value):
+    """Whether a bare word is clearly a domain, IP or AS number."""
+    try:
+        kind, name = atlas.classify(value)
+    except ValueError:
+        return False
+    # a domain needs a dot, so that a mistyped command is still an error
+    return kind != "domain" or "." in name
+
+
+def with_implied_tui(argv):
+    """Turn `astrolabe [options] TARGET` into `astrolabe [options] tui TARGET`."""
+    i = 0
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] == "--db" else 1
+    # no command name has a dot or looks like an address, so they never match
+    if i < len(argv) and is_target(argv[i]):
+        return argv[:i] + ["tui"] + argv[i:]
+    return argv
 
 
 def domain_arg(value):
@@ -79,7 +110,8 @@ def run(args):
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    args = parser().parse_args(
+        with_implied_tui(sys.argv[1:] if argv is None else list(argv)))
     try:
         return run(args)
     except (ValueError, KeyError, dns.DNSError) as exc:
