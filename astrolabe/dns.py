@@ -1,5 +1,6 @@
 """A small DNS client: ordinary queries and AXFR, standard library only."""
 
+import base64
 import ipaddress
 import secrets
 import socket
@@ -9,7 +10,8 @@ import time
 TYPES = {
     "A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "HINFO": 13, "MX": 15,
     "TXT": 16, "RP": 17, "AFSDB": 18, "AAAA": 28, "SRV": 33, "NAPTR": 35,
-    "DS": 43, "RRSIG": 46, "NSEC": 47, "DNSKEY": 48, "AXFR": 252, "CAA": 257,
+    "DS": 43, "RRSIG": 46, "NSEC": 47, "DNSKEY": 48, "NSEC3": 50, "NSEC3PARAM": 51,
+    "CDS": 59, "CDNSKEY": 60, "AXFR": 252, "CAA": 257,
 }
 TYPE_NAMES = {v: k for k, v in TYPES.items()}
 RCODES = {1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED", 9: "NOTAUTH"}
@@ -80,6 +82,23 @@ def _strings(data):
     return out
 
 
+def _type_bitmap(data):
+    pos, found = 0, []
+    while pos < len(data):
+        window, size = data[pos], data[pos + 1]
+        for i, byte in enumerate(data[pos + 2:pos + 2 + size]):
+            for bit in range(8):
+                if byte & (0x80 >> bit):
+                    number = window * 256 + i * 8 + bit
+                    found.append(TYPE_NAMES.get(number, f"TYPE{number}"))
+        pos += 2 + size
+    return " ".join(found)
+
+
+def _stamp(seconds):
+    return time.strftime("%Y%m%d%H%M%S", time.gmtime(seconds))
+
+
 def decode_rdata(rtype, msg, start, length):
     data = msg[start:start + length]
     name = TYPE_NAMES.get(rtype)
@@ -114,6 +133,28 @@ def decode_rdata(rtype, msg, start, length):
     if name == "CAA":
         n = data[1]
         return f'{data[0]} {_text(data[2:2 + n])} "{_text(data[2 + n:], special=chr(34))}"'
+    if name in ("DS", "CDS"):
+        tag, alg, digest_type = struct.unpack("!HBB", data[:4])
+        return f"{tag} {alg} {digest_type} {data[4:].hex()}"
+    if name in ("DNSKEY", "CDNSKEY"):
+        flags, protocol, alg = struct.unpack("!HBB", data[:4])
+        return f"{flags} {protocol} {alg} {base64.b64encode(data[4:]).decode()}"
+    if name == "RRSIG":
+        covered, alg, labels, ttl, expires, began, tag = struct.unpack("!HBBIIIH", data[:18])
+        signer, pos = read_name(msg, start + 18)
+        return (f"{TYPE_NAMES.get(covered, f'TYPE{covered}')} {alg} {labels} {ttl} {_stamp(expires)} "
+                f"{_stamp(began)} {tag} {signer} {base64.b64encode(msg[pos:start + length]).decode()}")
+    if name == "NSEC":
+        following, pos = read_name(msg, start)
+        return f"{following} {_type_bitmap(msg[pos:start + length])}"
+    if name in ("NSEC3", "NSEC3PARAM"):
+        alg, flags, iterations, n = struct.unpack("!BBHB", data[:5])
+        head = f"{alg} {flags} {iterations} {data[5:5 + n].hex() or '-'}"
+        if name == "NSEC3PARAM":
+            return head
+        size = data[5 + n]
+        following = base64.b32hexencode(data[6 + n:6 + n + size]).decode().rstrip("=")
+        return f"{head} {following} {_type_bitmap(data[6 + n + size:])}"
     return f"\\# {length} {data.hex()}"
 
 
@@ -184,10 +225,12 @@ def _send_tcp(sock, packet):
     sock.sendall(struct.pack("!H", len(packet)) + packet)
 
 
-def query(name, rtype, server=None, port=53, timeout=4.0):
-    """Return the answer records for name/rtype ([] if there are none)."""
-    server = server or system_resolver()
+def _exchange(name, rtype, server, port, timeout, dnssec=False):
+    """Send one query. Return (flags, rcode, answer records)."""
     qid, packet = build_query(name, rtype)
+    if dnssec:  # add an EDNS record with the DO bit, asking for signatures
+        packet = (packet[:10] + struct.pack("!H", 1) + packet[12:]
+                  + b"\0" + struct.pack("!HHIH", 41, 1232, 0x8000, 0))
     family = socket.AF_INET6 if ":" in server else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_DGRAM) as sock:
@@ -204,11 +247,20 @@ def query(name, rtype, server=None, port=53, timeout=4.0):
         raise DNSError(f"{rtype} query for {name} failed: {exc}") from exc
     if rid != qid:
         raise DNSError("reply ID does not match the query")
-    if rcode == 3:
-        return []
-    if rcode:
+    if rcode and rcode != 3:
         raise DNSError(f"{name}: server answered {RCODES.get(rcode, rcode)}")
-    return records
+    return flags, rcode, records
+
+
+def query(name, rtype, server=None, port=53, timeout=4.0):
+    """Return the answer records for name/rtype ([] if there are none)."""
+    return _exchange(name, rtype, server or system_resolver(), port, timeout)[2]
+
+
+def query_dnssec(name, rtype, server, port=53, timeout=4.0):
+    """Like query, with signatures. Also says whether the resolver validated it."""
+    flags, _, records = _exchange(name, rtype, server, port, timeout, dnssec=True)
+    return records, bool(flags & 0x0020)
 
 
 def axfr(zone, server, port=53, timeout=30.0):

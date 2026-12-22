@@ -35,8 +35,10 @@ def get_json(url, timeout=20, retry=True):
         raise SourceError(f"{urllib.parse.urlsplit(url).hostname}: {exc}") from exc
 
 
-def ripestat(store, call, resource):
+def ripestat(store, call, resource, **params):
     url = RIPESTAT.format(call, urllib.parse.quote(str(resource)))
+    if params:
+        url += "&" + urllib.parse.urlencode(params)
     return store.cached(url, lambda: get_json(url))["data"]
 
 
@@ -137,17 +139,43 @@ def registration(store, name):
     raise SourceError(f"no public registration data for {name}")
 
 
-def certificate_names(store, domain):
-    """Names under domain that appear in certificate transparency logs."""
+def _under(names, domain):
+    """The names that are the domain or below it, without wildcards."""
+    found = set()
+    for name in names:
+        name = name.strip().lower().removeprefix("*.")
+        if name == domain or name.endswith("." + domain):
+            found.add(name)
+    return sorted(found)
+
+
+def crtsh_names(store, domain):
     url = "https://crt.sh/?output=json&q=" + urllib.parse.quote(domain)
 
     def fetch():
-        found = set()
-        for cert in get_json(url, timeout=60):
-            for name in cert.get("name_value", "").lower().split("\n"):
-                name = name.removeprefix("*.")
-                if name == domain or name.endswith("." + domain):
-                    found.add(name)
-        return sorted(found)
+        certs = get_json(url, timeout=60)
+        return _under((n for c in certs for n in c.get("name_value", "").split("\n")), domain)
 
     return store.cached(url, fetch)
+
+
+def certspotter_names(store, domain):
+    url = ("https://api.certspotter.com/v1/issuances?include_subdomains=true&expand=dns_names"
+           "&domain=" + urllib.parse.quote(domain))
+
+    def fetch():
+        names, after = [], ""
+        for page in range(5):  # the free service is rate limited
+            try:
+                certs = get_json(url + after)
+            except SourceError:
+                if not page:
+                    raise
+                break  # keep what we already have
+            if not certs:
+                break
+            names += [n for c in certs for n in c.get("dns_names", [])]
+            after = "&after=" + urllib.parse.quote(str(certs[-1]["id"]))
+        return _under(names, domain)
+
+    return store.cached("certspotter:" + domain, fetch)

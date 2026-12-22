@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest import mock
 
-from astrolabe import atlas, cli, dns, sources
+from astrolabe import atlas, base, cli, dns, dnssec, mail, sources, trace
 from astrolabe.store import Store
 
 
@@ -58,8 +58,12 @@ class AXFR(unittest.TestCase):
         store = Store(":memory:")
         first = atlas.transfer(store, "lab.test", "127.0.0.1", serve([[SOA, HOST, SOA]]))[0]
         second = atlas.transfer(store, "lab.test", "127.0.0.1", serve([[SOA, NOTE, SOA]]))[0]
-        _, rows = atlas.zone_page(store, first, rtype="a")
-        self.assertEqual(rows[1][1], ("ip", "10.0.0.1"))
+        rows = atlas.zone_page(store, first, rtype="a")
+        self.assertEqual(rows[2][1], ("ip", "10.0.0.1"))
+        self.assertIn("10.0.0.0/24", atlas.nets_page(store, first)[0][0])
+        found = atlas.search_page(store, "WWW")
+        self.assertIn(("ip", "10.0.0.1"), [link for _, link in found])
+        self.assertIn("no matches", atlas.search_page(store, "absent")[0][0])
         _, changes = atlas.diff_page(store, first, second)
         self.assertEqual([text[0] for text, _ in changes], ["-", "+"])
 
@@ -103,6 +107,53 @@ class CommandLine(unittest.TestCase):
     def test_commands_and_typos_are_left_alone(self):
         for argv in (["look", "example.com"], ["lok"], ["--db", "a.db", "zones"]):
             self.assertEqual(cli.with_implied_tui(argv), argv)
+
+
+class DNSSEC(unittest.TestCase):
+    # the worked example from RFC 4509
+    KEY = ("256 3 5 AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822aJ5iI9BMzNXxeYCmZ"
+           "DRD99WYwYqUSdjMmmAphXdvxegXd/M5+X7OrzKBaMbCVdFLUUh6DhweJBjEVv5f2wwjM9XzcnOf+EPbt"
+           "G9DMBmADjFDc2w/rljwvFw==")
+    DS = "60485 5 2 d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a"
+
+    def test_key_tag_and_digest(self):
+        self.assertEqual(dnssec.key_tag(dnssec.key_rdata(self.KEY)), 60485)
+        self.assertTrue(dnssec.ds_matches("dskey.example.com", self.KEY, self.DS))
+        self.assertFalse(dnssec.ds_matches("other.example.com", self.KEY, self.DS))
+
+
+class Email(unittest.TestCase):
+    def test_reads_spf_and_inherits_dmarc(self):
+        zone = {("mail.example.com", "TXT"): ['"v=spf1 ip4:10.0.0.0/8 include:x.test -all"'],
+                ("_dmarc.example.com", "TXT"): ['"v=DMARC1; p=none; " "sp=reject"']}
+
+        def lookup(store, name, rtype):
+            return [{"type": rtype, "value": v} for v in zone.get((name, rtype), [])]
+
+        with mock.patch.object(base, "lookup", lookup):
+            text = "\n".join(t for t, _ in mail.page(None, "mail.example.com"))
+        self.assertIn("include:x.test: allow whatever x.test permits", text)
+        self.assertIn("-all: reject everyone else", text)
+        self.assertIn("mail that fails the checks: reject it", text)
+
+
+class Loading(unittest.TestCase):
+    def test_rows_arrive_one_at_a_time(self):
+        sizes = []
+        atlas.page(Store(":memory:"), ("zones", None), lambda rows: sizes.append(len(rows)))
+        self.assertEqual(sizes, [1, 2])
+
+    def test_a_failed_source_keeps_earlier_rows(self):
+        def build():
+            yield "first", None
+            raise sources.SourceError("down")
+
+        rows = base.Rows()
+        base.section(rows, "x", build)
+        self.assertEqual([t for t, _ in rows], ["# x", "  first", "  unavailable: down"])
+
+    def test_traceroute_to_localhost(self):
+        self.assertEqual([h[1::2] for h in trace.hops("127.0.0.1", timeout=1)], [("127.0.0.1", True)])
 
 
 class Parsing(unittest.TestCase):

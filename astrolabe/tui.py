@@ -3,10 +3,12 @@
 import curses
 import os
 import re
+import threading
+import time
 
 from . import atlas, dns
 
-HELP = ("Enter follow  b back  g go  x AXFR  z saved  / filter  r refresh  ? help  q quit")
+HELP = ("Enter follow  b back  g go  x AXFR  z saved  s search  / filter  r refresh  ? help  q quit")
 HELP_PAGE = ("help", [(line, None) for line in (
     "# Keys",
     "  up/down, j/k     move",
@@ -17,15 +19,19 @@ HELP_PAGE = ("help", [(line, None) for line in (
     "  g                go to a domain, IP or AS number",
     "  x                request a zone transfer (AXFR) for a domain",
     "  z                review saved transfers",
+    "  s                search all saved transfers",
     "  /                filter the lines on this page (empty clears)",
     "  r                reload from the sources, ignoring the cache",
     "  q                quit",
+    "# Loading",
+    "  pages fill in as sources answer; you can read, follow or go back meanwhile",
 )])
 
 
 def split_title(title):
     """(fixed words, the thing being looked at), e.g. ("domain ", "example.com")."""
-    found = re.fullmatch(r"(domain |ip |certificates for |AXFR |transfer #\d+: |(?=AS\d+$))(.+)", title)
+    found = re.fullmatch(r"(domain |ip |certificates for |AXFR |(?:hosts in )?transfer #\d+: |email |dnssec |"
+                         r"traceroute to |routing |search: |(?=AS\d+$))(.+)", title)
     return found.groups() if found else (title, "")
 
 
@@ -41,17 +47,33 @@ class View:
     def __init__(self, node, page):
         self.node, (self.title, self.rows) = node, page
         self.filter, self.cursor, self.top, self.left = "", 0, 0, 0
-        self.cursor = next((i for i, (_, link) in enumerate(self.rows) if link), 0)
+        self.loading, self.moved = False, False
 
     def visible(self):
         needle = self.filter.lower()
         return [r for r in self.rows if needle in r[0].lower()]
 
+    def load(self, store):
+        """Fill the page in from a background thread."""
+        def show(rows):
+            self.rows = list(rows)
+
+        def work():
+            try:
+                show(atlas.page(store, self.node, show)[1])
+            except Exception as exc:  # a thread must never write over the screen
+                show(self.rows + [(atlas.clean(f"failed: {exc}"), None)])
+            finally:
+                self.loading = False
+
+        self.loading = True
+        threading.Thread(target=work, daemon=True).start()
+
 
 class App:
     def __init__(self, screen, store, start):
         self.screen, self.store, self.status = screen, store, ""
-        self.history = [View(("zones", None), atlas.zones_page(store))]
+        self.history = [View(("zones", None), atlas.page(store, ("zones", None)))]
         self.accent = self.target = curses.A_BOLD
         self.scroll = curses.A_NORMAL
         self.brand, self.bar = curses.A_BOLD, curses.A_REVERSE  # without colour
@@ -100,6 +122,8 @@ class App:
         height, width = self.screen.getmaxyx()
         view, rows = self.view, self.view.visible()
         body = max(1, height - 4)
+        if not view.moved:  # start on the first link, once there is one
+            view.cursor = next((i for i, (_, link) in enumerate(rows) if link), 0)
         view.cursor = max(0, min(view.cursor, len(rows) - 1))
         view.top = max(min(view.top, view.cursor), view.cursor - body + 1)
         view.top = max(0, min(view.top, len(rows) - body))  # no gap after a resize
@@ -125,25 +149,22 @@ class App:
         if bar:
             for y in range(bar[1]):
                 self.put(2 + bar[0] + y, width, "│", self.scroll)
-        self.put(height - 2, 0, self.status, self.accent)
+        status = self.status
+        if not status and view.loading:
+            status = f"{'|/-\\'[int(time.monotonic() * 8) % 4]} loading... (b goes back)"
+        self.put(height - 2, 0, status, self.accent)
         self.put(height - 1, 0, HELP, curses.A_DIM)
         if refresh:
             self.screen.refresh()
 
-    def busy(self, message):
-        self.status = f"{message} (Ctrl-C cancels)"
-        self.draw()
-
-    def open(self, node, replace=False):
-        self.busy(f"loading {node[1] or node[0]}...")
+    def open(self, node, replace=False, store=None):
+        store = store or self.store
         try:
-            view = View(node, atlas.page(self.store, node))
-        except KeyboardInterrupt:
-            self.status = "cancelled"
-            return
-        except (ValueError, KeyError, dns.DNSError) as exc:
+            view = View(node, (atlas.title(store, node), []))
+        except (ValueError, KeyError) as exc:
             self.status = atlas.clean(exc)
             return
+        view.load(store)
         if replace:
             self.history[-1] = view
         else:
@@ -218,27 +239,17 @@ class App:
     def zone_transfer(self):
         kind, value = self.view.node or (None, None)
         zone = self.ask("AXFR zone (only where you have permission): ",
-                        value if kind in ("domain", "certs") else "")
+                        value if kind in ("domain", "certs", "email", "dnssec") else "")
         if not zone:
             return
-        log = []
         try:
             kind, zone = atlas.classify(zone)
             if kind != "domain":
                 raise ValueError("a zone transfer needs a domain")
-            self.busy(f"requesting {zone}...")
-            saved = atlas.transfer(self.store, zone,
-                                   report=lambda s: (log.append(s), self.busy(s)))
-        except KeyboardInterrupt:
-            self.status = "cancelled"
-            return
-        except (ValueError, dns.DNSError) as exc:
+        except ValueError as exc:
             self.status = atlas.clean(exc)
             return
-        rows = [("# Results", None)] + [(f"  {s}", None) for s in log]
-        rows += [(f"  open transfer #{i}", ("zone", str(i))) for i in saved]
-        self.history.append(View(("domain", zone), (f"AXFR {zone}", rows)))
-        self.status = "done" if saved else "no server allowed the transfer"
+        self.open(("axfr", zone))
 
     def handle(self, key):
         """Act on one key. Returns False to quit."""
@@ -251,6 +262,7 @@ class App:
         self.status = ""
         if key in moves:
             view.cursor += moves[key]
+            view.moved = True
         elif key in ("l", curses.KEY_RIGHT):
             view.left += 10
         elif key in ("h", curses.KEY_LEFT):
@@ -275,20 +287,29 @@ class App:
         elif key == "/":
             text = self.ask("filter: ", view.filter)
             if text is not None:
-                view.filter, view.cursor, view.top = text, 0, 0
+                view.filter, view.cursor, view.top, view.moved = text, 0, 0, False
+        elif key == "s":
+            text = self.ask("search saved transfers: ")
+            if text:
+                self.open(("search", text))
         elif key == "?":
             self.history.append(View(None, HELP_PAGE))
-        elif key == "r" and view.node:
-            self.store.refresh, before = True, self.store.refresh
-            self.open(view.node, replace=True)
-            self.store.refresh = before
+        elif key == "r" and view.node and view.node[0] != "axfr":  # never repeat AXFR unasked
+            self.open(view.node, replace=True, store=self.store.fresh())
         return True
 
     def loop(self):
         while True:
             self.draw()
             try:
-                if not self.handle(self.screen.get_wch()):
+                # wake up regularly while loading, to show what has arrived
+                self.screen.timeout(100 if self.view.loading else -1)
+                try:
+                    key = self.screen.get_wch()
+                except curses.error:  # timed out
+                    continue
+                self.screen.timeout(-1)
+                if not self.handle(key):
                     return
             except KeyboardInterrupt:
                 return

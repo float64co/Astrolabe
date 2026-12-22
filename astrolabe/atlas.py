@@ -8,14 +8,8 @@ import ipaddress
 import re
 import time
 
-from . import dns, sources
-
-LOOKUP_ERRORS = (dns.DNSError, sources.SourceError)
-
-
-def clean(text):
-    """Remote data must not be able to send escape sequences to the terminal."""
-    return "".join(c if c.isprintable() else "?" for c in str(text))
+from . import dns, dnssec, mail, sources, trace
+from .base import Rows, clean, lookup, section, watching
 
 
 def classify(target):
@@ -37,22 +31,6 @@ def classify(target):
         raise ValueError(f"not a valid domain: {target!r}") from exc
 
 
-def _section(rows, title, build):
-    """Add a section, reporting a failed source without losing the page."""
-    rows.append((f"# {title}", None))
-    try:
-        found = list(build())
-    except LOOKUP_ERRORS as exc:
-        found = [(f"unavailable: {exc}", None)]
-    except (KeyError, TypeError, IndexError, AttributeError):
-        found = [("unavailable: unexpected response format", None)]
-    rows.extend((f"  {clean(t)}", link) for t, link in found or [("none", None)])
-
-
-def _lookup(store, name, rtype):
-    return store.cached(f"dns:{rtype}:{name}", lambda: dns.query(name, rtype), ttl=600)
-
-
 def _link_for(record):
     """Where a DNS record leads, if anywhere."""
     rtype, value = record["type"], record["value"]
@@ -66,10 +44,11 @@ def _link_for(record):
 
 
 def domain_page(store, name):
-    rows = []
+    rows = Rows()
     for rtype in ("A", "AAAA", "CNAME", "NS", "MX", "TXT", "SOA", "CAA"):
-        _section(rows, rtype, lambda: [
-            (r["value"], _link_for(r)) for r in _lookup(store, name, rtype) if r["type"] == rtype])
+        section(rows, rtype, lambda: [
+            (r["value"], _link_for(r)) for r in lookup(store, name, rtype)])
+
     def registration():
         registered, fields = sources.registration(store, name)
         if registered != name:
@@ -77,49 +56,101 @@ def domain_page(store, name):
         for k, v in fields:
             yield f"{k}: {v}", None
 
-    _section(rows, "Registration", registration)
-    rows.append(("# Explore", None))
-    rows.append(("  subdomains seen in certificates", ("certs", name)))
+    section(rows, "Registration", registration)
+    rows.add("# Explore")
+    rows.add("  subdomains seen in certificates", ("certs", name))
+    rows.add("  email health", ("email", name))
+    rows.add("  DNSSEC", ("dnssec", name))
+    rows.add("  traceroute", ("trace", name))
     if "." in name:
         parent = name.split(".", 1)[1]
         if "." in parent:
-            rows.append((f"  parent: {parent}", ("domain", parent)))
-    return f"domain {name}", rows
+            rows.add(f"  parent: {parent}", ("domain", parent))
+    return rows
 
 
 def certs_page(store, name):
-    rows = []
-    _section(rows, "Names in certificate logs (crt.sh)", lambda: [
-        (n, ("domain", n)) for n in sources.certificate_names(store, name)])
-    return f"certificates for {name}", rows
+    rows = Rows()
+
+    def names():
+        seen = set()
+        for label, source in (("Cert Spotter", sources.certspotter_names),
+                              ("crt.sh", sources.crtsh_names)):
+            try:
+                found = source(store, name)
+            except sources.SourceError as exc:
+                yield f"({label} unavailable: {exc})", None
+                continue
+            new = [n for n in found if n not in seen]
+            seen.update(new)
+            yield f"({label}: {len(found)} names, {len(new)} new)", None
+            for n in new:
+                yield n, ("domain", n)
+
+    section(rows, "Names in certificate logs", names)
+    return rows
+
+
+RPKI = {
+    "valid": "valid: a signed authorisation matches this origin",
+    "unknown": "unknown: no authorisation published, so hijacks cannot be filtered",
+    "invalid_asn": "INVALID: authorisations exist, but not for this network",
+    "invalid_length": "INVALID: the announcement is more specific than authorised",
+    "invalid": "INVALID: conflicts with the published authorisations",
+}
+
+
+def rpki_rows(store, asn, prefix):
+    data = sources.ripestat(store, "rpki-validation", f"AS{asn}", prefix=prefix)
+    status = data["status"]
+    yield f"{prefix} from AS{asn}: {RPKI.get(status, status)}", ("asn", str(asn))
+    for roa in data.get("validating_roas", []):
+        yield f"  authorised: {roa['prefix']} up to /{roa['max_length']} by AS{roa['origin']}", None
+
+
+def rpki_page(store, value):
+    asn, prefix = value.split()
+    rows = Rows()
+    section(rows, "Route origin validation (RPKI)", lambda: rpki_rows(store, asn, prefix))
+    return rows
 
 
 def ip_page(store, ip):
     address = ipaddress.ip_address(ip)
-    rows = []
-    _section(rows, "Reverse DNS", lambda: [
-        (r["value"], _link_for(r))
-        for r in _lookup(store, address.reverse_pointer, "PTR") if r["type"] == "PTR"])
+    rows = Rows()
+    section(rows, "Reverse DNS", lambda: [
+        (r["value"], _link_for(r)) for r in lookup(store, address.reverse_pointer, "PTR")])
+    rows.add("# Explore")
+    rows.add("  traceroute", ("trace", ip))
     if not address.is_global:
-        rows += [("# Network", None), ("  private or reserved address: no public data", None)]
-        return f"ip {ip}", rows
+        rows.add("# Network")
+        rows.add("  private or reserved address: no public data")
+        return rows
+
+    announced = []
 
     def network():
         info = sources.ripestat(store, "network-info", ip)
         if info.get("prefix"):
             yield f"prefix {info['prefix']}", None
         for asn in info.get("asns", []):
+            announced.append((asn, info.get("prefix")))
             holder = sources.ripestat(store, "as-overview", f"AS{asn}").get("holder", "")
             yield f"AS{asn} {holder}", ("asn", str(asn))
 
-    _section(rows, "Network (RIPEstat)", network)
-    _section(rows, "Ownership (RDAP)", lambda: [
+    def security():
+        for asn, prefix in announced:
+            yield from rpki_rows(store, asn, prefix)
+
+    section(rows, "Network (RIPEstat)", network)
+    section(rows, "Routing security (RPKI)", security)
+    section(rows, "Ownership (RDAP)", lambda: [
         (f"{k}: {v}", None) for k, v in sources.rdap_summary(sources.rdap(store, "ip", ip))])
-    return f"ip {ip}", rows
+    return rows
 
 
 def asn_page(store, asn):
-    rows = []
+    rows = Rows()
 
     def overview():
         data = sources.ripestat(store, "as-overview", f"AS{asn}")
@@ -138,14 +169,14 @@ def asn_page(store, asn):
     def prefixes():
         found = sources.ripestat(store, "announced-prefixes", f"AS{asn}").get("prefixes", [])
         for p in found[:100]:
-            yield p["prefix"], None
+            yield p["prefix"], ("rpki", f"{asn} {p['prefix']}")
         if len(found) > 100:
             yield f"({len(found) - 100} more not shown)", None
 
-    _section(rows, "Overview", overview)
-    _section(rows, "Neighbours (left is usually upstream)", neighbours)
-    _section(rows, "Announced prefixes", prefixes)
-    return f"AS{asn}", rows
+    section(rows, "Overview", overview)
+    section(rows, "Neighbours (left is usually upstream)", neighbours)
+    section(rows, "Announced prefixes (follow one to check its RPKI)", prefixes)
+    return rows
 
 
 def when(stamp):
@@ -153,13 +184,14 @@ def when(stamp):
 
 
 def zones_page(store, _=None):
-    rows = [("# Saved zone transfers", None)]
+    rows = Rows()
+    rows.add("# Saved zone transfers")
     for z in store.zones():
-        rows.append((f"  #{z['id']}  {when(z['at'])}  {z['zone']}  "
-                     f"{z['count']} records from {z['server']}", ("zone", str(z["id"]))))
+        rows.add(f"  #{z['id']}  {when(z['at'])}  {z['zone']}  "
+                 f"{z['count']} records from {z['server']}", ("zone", str(z["id"])))
     if len(rows) == 1:
-        rows.append(("  none yet", None))
-    return "saved transfers", rows
+        rows.add("  none yet")
+    return rows
 
 
 def record_line(r):
@@ -171,10 +203,57 @@ def zone_page(store, zone_id, rtype=None, grep=None):
     records = [r for r in saved["records"]
                if (not rtype or r["type"] == rtype.upper())
                and (not grep or grep.lower() in record_line(r).lower())]
-    rows = [(f"# {len(records)} of {len(saved['records'])} records, "
-             f"from {clean(saved['server'])} at {when(saved['at'])}", None)]
-    rows += [(record_line(r), _link_for(r)) for r in records]
-    return f"transfer #{zone_id}: {clean(saved['zone'])}", rows
+    rows = Rows()
+    rows.add(f"# {len(records)} of {len(saved['records'])} records, "
+             f"from {saved['server']} at {when(saved['at'])}")
+    rows.add("hosts grouped by subnet", ("nets", str(zone_id)))
+    for r in records:
+        rows.add(record_line(r), _link_for(r))
+    return rows
+
+
+def subnets(records):
+    """{network: [(address, name)]}, grouping by /24 for IPv4 and /64 for IPv6."""
+    found = {}
+    for r in records:
+        if r["type"] in ("A", "AAAA"):
+            address = ipaddress.ip_address(r["value"])
+            net = ipaddress.ip_network((address, 24 if address.version == 4 else 64), strict=False)
+            found.setdefault(net, set()).add((address, r["name"]))
+    order = sorted(found, key=lambda n: (n.version, n))
+    return {net: sorted(found[net]) for net in order}
+
+
+def nets_page(store, zone_id):
+    rows = Rows()
+    for net, hosts in subnets(store.zone(int(zone_id))["records"]).items():
+        rows.add(f"# {net}  ({len(hosts)})")
+        rows.add("  about this network", ("ip", str(hosts[0][0])))
+        for address, name in hosts:
+            rows.add(f"  {str(address):<39} {name}", ("ip", str(address)))
+    if not rows:
+        rows.add("no address records in this transfer")
+    return rows
+
+
+def search_page(store, text):
+    rows = Rows()
+    needle, matches = text.lower(), 0
+    for z in store.zones():
+        records = store.zone(z["id"])["records"]
+        found = [r for r in records if needle in record_line(r).lower()]
+        if not found:
+            continue
+        rows.add(f"# #{z['id']}  {z['zone']}  from {z['server']}")
+        rows.add("  open this transfer", ("zone", str(z["id"])))
+        for r in found[:200]:
+            rows.add("  " + record_line(r), _link_for(r))
+        if len(found) > 200:
+            rows.add(f"  ({len(found) - 200} more not shown)")
+        matches += len(found)
+    if not matches:
+        rows.add("no matches in saved transfers")
+    return rows
 
 
 def diff_page(store, old_id, new_id):
@@ -234,9 +313,37 @@ def transfer(store, zone, server=None, port=53, report=lambda line: None):
     return saved
 
 
-PAGES = {"domain": domain_page, "certs": certs_page, "ip": ip_page, "asn": asn_page,
-         "zones": zones_page, "zone": zone_page}
+def axfr_page(store, zone):
+    rows = Rows()
+    rows.add("# Results")
+    saved = transfer(store, zone, report=lambda line: rows.add(f"  {line}"))
+    for i in saved:
+        rows.add(f"  open transfer #{i}", ("zone", str(i)))
+    if not saved:
+        rows.add("  no server allowed the transfer")
+    return rows
 
 
-def page(store, node):
-    return PAGES[node[0]](store, node[1])
+PAGES = {
+    "domain": (domain_page, "domain {}"), "certs": (certs_page, "certificates for {}"),
+    "ip": (ip_page, "ip {}"), "asn": (asn_page, "AS{}"), "rpki": (rpki_page, "routing AS{}"),
+    "email": (mail.page, "email {}"), "dnssec": (dnssec.page, "dnssec {}"),
+    "trace": (trace.page, "traceroute to {}"), "zones": (zones_page, "saved transfers"),
+    "zone": (zone_page, "transfer #{}"), "nets": (nets_page, "hosts in transfer #{}"),
+    "search": (search_page, "search: {}"), "axfr": (axfr_page, "AXFR {}"),
+}
+
+
+def title(store, node):
+    """A page's title, available before the page has loaded."""
+    kind, value = node
+    text = PAGES[kind][1].format(value)
+    if kind in ("zone", "nets"):
+        text += f": {store.zone(int(value))['zone']}"
+    return clean(text)
+
+
+def page(store, node, on_change=None):
+    """Build a page. on_change(rows) is called as rows arrive."""
+    with watching(on_change):
+        return title(store, node), PAGES[node[0]][0](store, node[1])

@@ -33,6 +33,13 @@ such as `--refresh` can go before it.
     astrolabe example.com          # the TUI, starting at a domain, IP or AS number
     astrolabe look 1.1.1.1         # also: a domain, or AS13335
     astrolabe subdomains example.com
+    astrolabe trace example.com    # traceroute, naming each network; no root needed
+    astrolabe email example.com    # MX, SPF, DMARC and MTA-STS in plain English
+    astrolabe dnssec example.com   # keys, DS records and signature dates
+
+In the TUI, these are links under "Explore" on a domain page. Pages fill in as
+sources answer, so you can read or move on while slow ones load. An IP page
+also checks its route with RPKI.
 
 ## Zone transfers (AXFR)
 
@@ -40,13 +47,18 @@ such as `--refresh` can go before it.
     astrolabe zones                  # saved transfers
     astrolabe show 1 --type TXT --grep foo
     astrolabe diff 1 2
+    astrolabe nets 1                            # hosts grouped by subnet
+    astrolabe search mail                       # across every saved transfer
 
 Only request transfers from servers you have permission to test. AXFR runs only
 when you ask for it; browsing never triggers it.
 
 ## Notes
 
-- Sources: your DNS resolver, rdap.org (with WHOIS as a fallback), stat.ripe.net and crt.sh (often slow).
+- Sources: your DNS resolver, rdap.org (with WHOIS as a fallback), stat.ripe.net,
+  api.certspotter.com and crt.sh (often slow).
   They see what you look up.
+- If your resolver strips DNSSEC signatures, the DNSSEC page asks `1.1.1.1`.
+- Traceroute is Linux only. It sends UDP probes to the target.
 - Data is kept in `~/.local/share/astrolabe/astrolabe.db`.
 - Tests: `python3 -m unittest discover tests`
