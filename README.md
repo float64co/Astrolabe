@@ -4,9 +4,23 @@
 
 Explore domains, IP addresses and autonomous systems. Python 3.10+, no dependencies.
 
-Install the command:
+## Install
 
-    ln -s "$PWD/bin/astrolabe" ~/.local/bin/astrolabe
+With [pipx](https://pipx.pypa.io), from the project folder:
+
+    sudo apt install pipx   # Debian and Ubuntu
+    pipx ensurepath         # puts ~/.local/bin on your PATH; then open a new shell
+    pipx install .
+
+This installs a copy. After changing the code, run `pipx install --force .`, or
+install with `pipx install -e .` to pick up edits directly. To remove it, run
+`pipx uninstall astrolabe`.
+
+Without pipx, link the launcher into a directory that is already on your PATH:
+
+    sudo ln -s "$PWD/bin/astrolabe" /usr/local/bin/astrolabe
+
+The link points at the project folder, so moving or deleting the folder breaks it.
 
 Use it:
 
