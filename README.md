@@ -33,9 +33,13 @@ such as `--refresh` can go before it.
     astrolabe example.com          # the TUI, starting at a domain, IP or AS number
     astrolabe look 1.1.1.1         # also: a domain, or AS13335
     astrolabe subdomains example.com
-    astrolabe trace example.com    # traceroute, naming each network; no root needed
+    astrolabe traceroute example.com  # live loss and latency per hop; no root needed
     astrolabe email example.com    # MX, SPF, DMARC and MTA-STS in plain English
-    astrolabe dnssec example.com   # keys, DS records and signature dates
+    astrolabe dnssec example.com   # keys, signatures, verified from the root
+    astrolabe overview example.com # one screen: network, routing, DNS, mail, DNSSEC
+    astrolabe spf example.com      # every include, lookup count and who can send
+    astrolabe compare a.com b.com  # where two network paths split
+    astrolabe score AS13335        # how much of a network's routing RPKI covers
 
 In the TUI, these are links under "Explore" on a domain page. Pages fill in as
 sources answer, so you can read or move on while slow ones load. An IP page
@@ -59,6 +63,9 @@ when you ask for it; browsing never triggers it.
   api.certspotter.com and crt.sh (often slow).
   They see what you look up.
 - If your resolver strips DNSSEC signatures, the DNSSEC page asks `1.1.1.1`.
+- DNSSEC signatures are checked by Astrolabe's own code (RSA, ECDSA and
+  Ed25519; not Ed448). Proofs of non-existence (NSEC) are not checked.
+- `score` checks at most 200 prefixes, spread across the network.
 - Traceroute is Linux only. It sends UDP probes to the target.
 - Data is kept in `~/.local/share/astrolabe/astrolabe.db`.
 - Tests: `python3 -m unittest discover tests`

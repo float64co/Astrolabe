@@ -123,6 +123,7 @@ def page(store, name):
 
     base.section(rows, "Where mail goes (MX)", mx)
     base.section(rows, "Who may send (SPF)", spf)
+    rows.add("  full expansion, following every include", ("spf", name))
     base.section(rows, "What happens to forgeries (DMARC)", dmarc)
     base.section(rows, "Transport security", transport)
     rows.add("# Not checked")

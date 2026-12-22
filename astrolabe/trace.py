@@ -10,7 +10,7 @@ import socket
 import struct
 import time
 
-from . import base, sources
+from . import sources
 
 MSG_ERRQUEUE = getattr(socket, "MSG_ERRQUEUE", 0x2000)
 FIRST_PORT = 33434
@@ -71,33 +71,3 @@ def _describe(store, address):
         return f"AS{asns[0]} {holder}", ("asn", str(asns[0]))
     except (sources.SourceError, KeyError):
         return "", None
-
-
-def page(store, target):
-    rows = base.Rows()
-
-    def path():
-        try:
-            address = str(ipaddress.ip_address(target))
-        except ValueError:
-            found = base.lookup(store, target, "A")
-            if not found:
-                raise OSError(f"no IPv4 address for {target}")
-            address = found[0]["value"]
-        yield f"to {address}", ("ip", address)
-        last_asn, reached = None, False
-        for ttl, responder, ms, reached in hops(address):
-            if not responder:
-                yield f"{ttl:>2}  *", None
-                continue
-            where, asn = _describe(store, responder)
-            # mark the point where the path crosses into another network
-            if asn and asn != last_asn:
-                yield f"    -> {where}", asn
-                last_asn = asn
-            yield f"{ttl:>2}  {responder:<39} {ms:7.1f} ms  {'' if asn else where}", ("ip", responder)
-        if not reached:
-            yield "the destination did not answer; many hosts and firewalls stay silent", None
-
-    base.section(rows, "Path (hops are followable, as are the networks)", path)
-    return rows

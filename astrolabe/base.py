@@ -18,15 +18,36 @@ def clean(text):
     return "".join(c if c.isprintable() else "?" for c in str(text))
 
 
+class Cancelled(Exception):
+    """Nobody is waiting for this page any more."""
+
+
 @contextlib.contextmanager
-def watching(on_change):
-    """Call on_change(rows) for every row added by pages built in this thread."""
-    before = getattr(_local, "on_change", None)
-    _local.on_change = on_change
+def watching(on_change, stop=None):
+    """Call on_change(rows) for every row added by pages built in this thread.
+
+    stop is a threading.Event that tells a long-running page to finish.
+    """
+    before = getattr(_local, "on_change", None), getattr(_local, "stop", None)
+    _local.on_change, _local.stop = on_change, stop
     try:
         yield
     finally:
-        _local.on_change = before
+        _local.on_change, _local.stop = before
+
+
+def stopped():
+    stop = getattr(_local, "stop", None)
+    return bool(stop and stop.is_set())
+
+
+def publish(rows):
+    """Show these rows now; used by pages that redraw themselves."""
+    if stopped():
+        raise Cancelled
+    on_change = getattr(_local, "on_change", None)
+    if on_change:
+        on_change(rows)
 
 
 class Rows(list):

@@ -8,7 +8,7 @@ import time
 
 from . import atlas, dns
 
-HELP = ("Enter follow  b back  g go  x AXFR  z saved  s search  / filter  r refresh  ? help  q quit")
+HELP = ("Enter open  b back  g go  x AXFR  z saved  s find  c compare  / filter  ? help  q quit")
 HELP_PAGE = ("help", [(line, None) for line in (
     "# Keys",
     "  up/down, j/k     move",
@@ -20,6 +20,7 @@ HELP_PAGE = ("help", [(line, None) for line in (
     "  x                request a zone transfer (AXFR) for a domain",
     "  z                review saved transfers",
     "  s                search all saved transfers",
+    "  c                compare the network path to two targets",
     "  /                filter the lines on this page (empty clears)",
     "  r                reload from the sources, ignoring the cache",
     "  q                quit",
@@ -31,7 +32,8 @@ HELP_PAGE = ("help", [(line, None) for line in (
 def split_title(title):
     """(fixed words, the thing being looked at), e.g. ("domain ", "example.com")."""
     found = re.fullmatch(r"(domain |ip |certificates for |AXFR |(?:hosts in )?transfer #\d+: |email |dnssec |"
-                         r"traceroute to |routing |search: |(?=AS\d+$))(.+)", title)
+                         r"traceroute to |routing |search: |overview of |SPF tree for |RPKI score for |"
+                         r"compare |(?=AS\d+$))(.+)", title)
     return found.groups() if found else (title, "")
 
 
@@ -48,6 +50,7 @@ class View:
         self.node, (self.title, self.rows) = node, page
         self.filter, self.cursor, self.top, self.left = "", 0, 0, 0
         self.loading, self.moved = False, False
+        self.stop = threading.Event()
 
     def visible(self):
         needle = self.filter.lower()
@@ -60,7 +63,9 @@ class View:
 
         def work():
             try:
-                show(atlas.page(store, self.node, show)[1])
+                show(atlas.page(store, self.node, show, self.stop)[1])
+            except atlas.Cancelled:
+                pass
             except Exception as exc:  # a thread must never write over the screen
                 show(self.rows + [(atlas.clean(f"failed: {exc}"), None)])
             finally:
@@ -73,6 +78,7 @@ class View:
 class App:
     def __init__(self, screen, store, start):
         self.screen, self.store, self.status = screen, store, ""
+        self.dropped = []  # views removed from history, to be stopped
         self.history = [View(("zones", None), atlas.page(store, ("zones", None)))]
         self.accent = self.target = curses.A_BOLD
         self.scroll = curses.A_NORMAL
@@ -116,6 +122,32 @@ class App:
                 self.screen.addnstr(y, x, text, width - x, attr)
             except curses.error:  # writing the bottom-right cell raises
                 pass
+
+    def stop_hidden(self):
+        """Traceroute and score pages stop probing once you move away from them."""
+        for view in {*self.history[:-1], *self.dropped}:
+            if view.node and view.node[0] in ("traceroute", "score"):
+                view.stop.set()
+        self.dropped.clear()
+
+    def compare(self):
+        kind, value = self.view.node or (None, None)
+        first = value if kind in ("domain", "ip", "traceroute", "report") else None
+        if not first:
+            first = self.dialog("Compare paths", "First domain or IP address")
+        if not first:
+            return
+        second = self.dialog("Compare paths", f"Compare the path to {first} with:")
+        if not second:
+            return
+        try:
+            targets = [atlas.classify(t) for t in (first, second)]
+            if "asn" in (k for k, _ in targets):
+                raise ValueError("paths are traced to domains or IP addresses")
+        except ValueError as exc:
+            self.status = atlas.clean(exc)
+            return
+        self.open(("compare", " ".join(v for _, v in targets)))
 
     def draw(self, refresh=True):
         self.screen.erase()
@@ -166,6 +198,7 @@ class App:
             return
         view.load(store)
         if replace:
+            self.dropped.append(self.view)
             self.history[-1] = view
         else:
             self.history.append(view)
@@ -272,7 +305,7 @@ class App:
                 self.open(rows[view.cursor][1])
         elif key in ("b", "\x7f", "\b", curses.KEY_BACKSPACE):
             if len(self.history) > 1:
-                self.history.pop()
+                self.dropped.append(self.history.pop())
         elif key == "g":
             target = self.dialog("Go to", "Enter a domain, IP address or AS number")
             if target:
@@ -292,6 +325,8 @@ class App:
             text = self.ask("search saved transfers: ")
             if text:
                 self.open(("search", text))
+        elif key == "c":
+            self.compare()
         elif key == "?":
             self.history.append(View(None, HELP_PAGE))
         elif key == "r" and view.node and view.node[0] != "axfr":  # never repeat AXFR unasked
@@ -311,6 +346,7 @@ class App:
                 self.screen.timeout(-1)
                 if not self.handle(key):
                     return
+                self.stop_hidden()
             except KeyboardInterrupt:
                 return
 

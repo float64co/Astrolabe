@@ -1,12 +1,14 @@
 """Offline tests. AXFR runs against a fake server on localhost."""
 
+import json
 import socket
 import struct
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from astrolabe import atlas, base, cli, dns, dnssec, mail, sources, trace
+from astrolabe import atlas, base, chain, cli, dns, dnssec, mail, paths, score, sources, spf, trace, verify
 from astrolabe.store import Store
 
 
@@ -154,6 +156,62 @@ class Loading(unittest.TestCase):
 
     def test_traceroute_to_localhost(self):
         self.assertEqual([h[1::2] for h in trace.hops("127.0.0.1", timeout=1)], [("127.0.0.1", True)])
+
+
+class Signatures(unittest.TestCase):
+    def test_openssl_vectors(self):
+        vectors = json.loads(Path(__file__).with_name("vectors.json").read_text())
+        for algorithm, (key, signature) in vectors.items():
+            key, signature = bytes.fromhex(key), bytes.fromhex(signature)
+            with self.subTest(algorithm=algorithm):
+                self.assertTrue(verify.verify(int(algorithm), key, b"astrolabe test message", signature))
+                self.assertFalse(verify.verify(int(algorithm), key, b"something else", signature))
+
+    def test_unsigned_rrset_is_broken(self):
+        with self.assertRaisesRegex(chain.Broken, "no signature"):
+            chain.check_rrset("a.test", "A", [{"type": "A", "value": "10.0.0.1"}], [], "test")
+
+
+class SPF(unittest.TestCase):
+    def test_expands_includes_and_counts_lookups(self):
+        zone = {("a.test", "TXT"): ['"v=spf1 ip4:10.0.0.0/24 include:b.test -ip4:10.9.0.0/16 ~all"'],
+                ("b.test", "TXT"): ['"v=spf1 a ip4:10.0.0.128/25 include:a.test -all"'],
+                ("b.test", "A"): ["192.0.2.1"]}
+
+        def lookup(store, name, rtype):
+            return [{"type": rtype, "value": v} for v in zone.get((name, rtype), [])]
+
+        with mock.patch.object(base, "lookup", lookup):
+            found = spf.Expansion(None)
+            list(found.expand("a.test"))
+        self.assertEqual(found.lookups, 3)
+        self.assertEqual([str(n) for n in spf.totals(found.networks)[0]], ["10.0.0.0/24", "192.0.2.1/32"])
+        self.assertTrue(any("loop" in p for p in found.problems))
+
+
+class Paths(unittest.TestCase):
+    def test_divergence_ignores_silent_hops(self):
+        self.assertEqual(paths.divergence(["a", None, "c"], ["a", "b", "d"]), 2)
+        self.assertIsNone(paths.divergence(["a", "b"], ["a", None, "c"]))
+
+    def test_traceroute_counts_rounds(self):
+        rows = paths.traceroute_page(None, "127.0.0.1", rounds=2, interval=0)
+        self.assertIn("round 2", rows[0][0])
+        self.assertIn("0%", rows[2][0])
+
+
+class Score(unittest.TestCase):
+    def test_counts_and_lists_invalid_routes(self):
+        def ripestat(store, call, resource, **params):
+            if call == "announced-prefixes":
+                return {"prefixes": [{"prefix": p} for p in ("10.0.0.0/8", "11.0.0.0/8")]}
+            return {"status": "valid" if params["prefix"] == "10.0.0.0/8" else "invalid_asn"}
+
+        with mock.patch.object(sources, "ripestat", ripestat):
+            rows = score.page(None, "64500")
+        self.assertIn("# Safety score: 50/100  (with INVALID routes)", [t for t, _ in rows])
+        self.assertEqual(rows[-1][1], ("rpki", "64500 11.0.0.0/8"))
+        self.assertEqual(len(score.sample(list(range(1000)), 200)), 200)
 
 
 class Parsing(unittest.TestCase):

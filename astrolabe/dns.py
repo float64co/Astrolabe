@@ -99,6 +99,41 @@ def _stamp(seconds):
     return time.strftime("%Y%m%d%H%M%S", time.gmtime(seconds))
 
 
+def _wire_name(msg, pos):
+    """(uncompressed lower-case name, position after it), for signature checks."""
+    out, end, lowest = b"", None, pos
+    while True:
+        length = msg[pos]
+        if length & 0xC0 == 0xC0:
+            target = ((length & 0x3F) << 8) | msg[pos + 1]
+            if end is None:
+                end = pos + 2
+            if target >= lowest:
+                raise DNSError("bad compression pointer")
+            pos = lowest = target
+        elif length == 0:
+            return out + b"\0", (pos + 1 if end is None else end)
+        else:
+            out += bytes([length]) + msg[pos + 1:pos + 1 + length].lower()
+            pos += 1 + length
+
+
+def canonical_rdata(rtype, msg, start, length):
+    """Record data as DNSSEC signs it (RFC 4034, section 6.2)."""
+    name = TYPE_NAMES.get(rtype)
+    if name in ("NS", "CNAME", "PTR"):
+        return _wire_name(msg, start)[0]
+    if name == "MX":
+        return msg[start:start + 2] + _wire_name(msg, start + 2)[0]
+    if name == "SRV":
+        return msg[start:start + 6] + _wire_name(msg, start + 6)[0]
+    if name == "SOA":
+        mname, pos = _wire_name(msg, start)
+        rname, pos = _wire_name(msg, pos)
+        return mname + rname + msg[pos:pos + 20]
+    return msg[start:start + length]
+
+
 def decode_rdata(rtype, msg, start, length):
     data = msg[start:start + length]
     name = TYPE_NAMES.get(rtype)
@@ -158,7 +193,7 @@ def decode_rdata(rtype, msg, start, length):
     return f"\\# {length} {data.hex()}"
 
 
-def parse(msg):
+def parse(msg, wire=False):
     """Parse a message into (id, flags, rcode, answer records)."""
     try:
         qid, flags, qdcount, ancount, _, _ = struct.unpack("!6H", msg[:12])
@@ -178,6 +213,8 @@ def parse(msg):
                 "type": TYPE_NAMES.get(rtype, f"TYPE{rtype}"),
                 "value": decode_rdata(rtype, msg, pos, length),
             })
+            if wire:
+                records[-1]["wire"] = canonical_rdata(rtype, msg, pos, length).hex()
             pos += length
     except (IndexError, struct.error, ValueError) as exc:
         raise DNSError("malformed DNS message") from exc
@@ -225,24 +262,31 @@ def _send_tcp(sock, packet):
     sock.sendall(struct.pack("!H", len(packet)) + packet)
 
 
-def _exchange(name, rtype, server, port, timeout, dnssec=False):
+def _exchange(name, rtype, server, port, timeout, dnssec=False, unchecked=False):
     """Send one query. Return (flags, rcode, answer records)."""
     qid, packet = build_query(name, rtype)
     if dnssec:  # add an EDNS record with the DO bit, asking for signatures
         packet = (packet[:10] + struct.pack("!H", 1) + packet[12:]
                   + b"\0" + struct.pack("!HHIH", 41, 1232, 0x8000, 0))
+    if unchecked:  # CD bit: hand over the data even if validation fails
+        packet = packet[:3] + bytes([packet[3] | 0x10]) + packet[4:]
     family = socket.AF_INET6 if ":" in server else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_DGRAM) as sock:
             sock.settimeout(timeout)
             sock.connect((server, port))
             sock.send(packet)
-            reply = sock.recv(4096)
-        rid, flags, rcode, records = parse(reply) if not reply[2] & 0x02 else (qid, 0x0200, 0, [])
+            try:
+                reply = sock.recv(4096)
+            except TimeoutError:  # UDP gets lost: ask once more
+                sock.send(packet)
+                reply = sock.recv(4096)
+        rid, flags, rcode, records = parse(reply, dnssec) if not reply[2] & 0x02 else (qid, 0x0200, 0, [])
         if flags & 0x0200:  # truncated: ask again over TCP
             with socket.create_connection((server, port), timeout) as sock:
                 _send_tcp(sock, packet)
-                rid, flags, rcode, records = parse(_recv_message(sock, time.monotonic() + timeout))
+                rid, flags, rcode, records = parse(
+                    _recv_message(sock, time.monotonic() + timeout), dnssec)
     except (OSError, IndexError) as exc:
         raise DNSError(f"{rtype} query for {name} failed: {exc}") from exc
     if rid != qid:
@@ -257,9 +301,9 @@ def query(name, rtype, server=None, port=53, timeout=4.0):
     return _exchange(name, rtype, server or system_resolver(), port, timeout)[2]
 
 
-def query_dnssec(name, rtype, server, port=53, timeout=4.0):
+def query_dnssec(name, rtype, server, port=53, timeout=4.0, unchecked=False):
     """Like query, with signatures. Also says whether the resolver validated it."""
-    flags, _, records = _exchange(name, rtype, server, port, timeout, dnssec=True)
+    flags, _, records = _exchange(name, rtype, server, port, timeout, True, unchecked)
     return records, bool(flags & 0x0020)
 
 

@@ -8,8 +8,8 @@ import ipaddress
 import re
 import time
 
-from . import dns, dnssec, mail, sources, trace
-from .base import Rows, clean, lookup, section, watching
+from . import dns, dnssec, mail, paths, report, score, sources, spf
+from .base import Cancelled, Rows, clean, lookup, section, watching
 
 
 def classify(target):
@@ -58,10 +58,12 @@ def domain_page(store, name):
 
     section(rows, "Registration", registration)
     rows.add("# Explore")
+    rows.add("  one-screen overview", ("report", name))
+    rows.add("  full SPF expansion", ("spf", name))
     rows.add("  subdomains seen in certificates", ("certs", name))
     rows.add("  email health", ("email", name))
     rows.add("  DNSSEC", ("dnssec", name))
-    rows.add("  traceroute", ("trace", name))
+    rows.add("  traceroute", ("traceroute", name))
     if "." in name:
         parent = name.split(".", 1)[1]
         if "." in parent:
@@ -121,7 +123,7 @@ def ip_page(store, ip):
     section(rows, "Reverse DNS", lambda: [
         (r["value"], _link_for(r)) for r in lookup(store, address.reverse_pointer, "PTR")])
     rows.add("# Explore")
-    rows.add("  traceroute", ("trace", ip))
+    rows.add("  traceroute", ("traceroute", ip))
     if not address.is_global:
         rows.add("# Network")
         rows.add("  private or reserved address: no public data")
@@ -174,6 +176,7 @@ def asn_page(store, asn):
             yield f"({len(found) - 100} more not shown)", None
 
     section(rows, "Overview", overview)
+    rows.add("  RPKI safety score", ("score", asn))
     section(rows, "Neighbours (left is usually upstream)", neighbours)
     section(rows, "Announced prefixes (follow one to check its RPKI)", prefixes)
     return rows
@@ -328,9 +331,12 @@ PAGES = {
     "domain": (domain_page, "domain {}"), "certs": (certs_page, "certificates for {}"),
     "ip": (ip_page, "ip {}"), "asn": (asn_page, "AS{}"), "rpki": (rpki_page, "routing AS{}"),
     "email": (mail.page, "email {}"), "dnssec": (dnssec.page, "dnssec {}"),
-    "trace": (trace.page, "traceroute to {}"), "zones": (zones_page, "saved transfers"),
+    "traceroute": (paths.traceroute_page, "traceroute to {}"), "zones": (zones_page, "saved transfers"),
     "zone": (zone_page, "transfer #{}"), "nets": (nets_page, "hosts in transfer #{}"),
     "search": (search_page, "search: {}"), "axfr": (axfr_page, "AXFR {}"),
+    "report": (report.page, "overview of {}"), "spf": (spf.page, "SPF tree for {}"),
+    "score": (score.page, "RPKI score for AS{}"),
+    "compare": (paths.compare_page, "compare {}"),
 }
 
 
@@ -343,7 +349,7 @@ def title(store, node):
     return clean(text)
 
 
-def page(store, node, on_change=None):
+def page(store, node, on_change=None, stop=None):
     """Build a page. on_change(rows) is called as rows arrive."""
-    with watching(on_change):
+    with watching(on_change, stop):
         return title(store, node), PAGES[node[0]][0](store, node[1])

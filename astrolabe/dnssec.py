@@ -5,7 +5,7 @@ import datetime
 import hashlib
 import struct
 
-from . import base, dns
+from . import base, chain, dns
 
 ALGORITHMS = {5: "RSASHA1", 7: "RSASHA1-NSEC3", 8: "RSASHA256", 10: "RSASHA512",
               13: "ECDSAP256SHA256", 14: "ECDSAP384SHA384", 15: "ED25519", 16: "ED448"}
@@ -40,11 +40,23 @@ def ds_matches(owner, dnskey, ds):
 def fetch(name, rtype):
     """(records, validated by the resolver, resolver used)."""
     server = dns.system_resolver()
-    records, validated = dns.query_dnssec(name, rtype, server)
-    if records and not any(r["type"] == "RRSIG" for r in records):
-        server = FALLBACK
+    try:
         records, validated = dns.query_dnssec(name, rtype, server)
+        if records and not any(r["type"] == "RRSIG" for r in records):
+            server = FALLBACK
+            records, validated = dns.query_dnssec(name, rtype, server)
+    except dns.DNSError as exc:
+        if "SERVFAIL" not in str(exc):
+            raise
+        # probably failed validation: fetch it anyway and judge it ourselves
+        server, validated = FALLBACK, False
+        records, _ = dns.query_dnssec(name, rtype, server, unchecked=True)
     return records, validated, server
+
+
+def signed_records(store, name, rtype):
+    """Records with signatures and wire form, for checking the chain."""
+    return store.cached(f"signed:{rtype}:{name}", lambda: fetch(name, rtype)[0], ttl=600)
 
 
 def _signature(value, now):
@@ -63,7 +75,7 @@ def page(store, name):
 
     def get(rtype):
         if rtype not in got:
-            got[rtype] = store.cached(f"dnssec:{rtype}:{name}", lambda: fetch(name, rtype), ttl=600)
+            got[rtype] = store.cached(f"dnssec2:{rtype}:{name}", lambda: fetch(name, rtype), ttl=600)
         return got[rtype]
 
     def of(rtype):
@@ -111,10 +123,20 @@ def page(store, name):
                 if record["type"] == "RRSIG":
                     yield _signature(record["value"], now), None
 
+    def verification():
+        try:
+            for ok, message in chain.walk(name, lambda n, t: signed_records(store, n, t)):
+                yield f"{'ok ' if ok else '-- '} {message}", None
+        except chain.Broken as exc:
+            yield f"FAILED  {exc}", None
+        except chain.verify.Unsupported as exc:
+            yield f"cannot check: {exc}", None
+
     base.section(rows, "Status", status)
+    base.section(rows, "Signature verification, from the root", verification)
     base.section(rows, "Delegation from the parent (DS)", delegation)
     base.section(rows, "Keys (DNSKEY)", keys)
     base.section(rows, "Signatures (RRSIG)", signatures)
     rows.add("# Limits")
-    rows.add("  digests and dates are checked here; the signatures themselves are not verified")
+    rows.add("  proofs that a record does not exist (NSEC, NSEC3) are not verified")
     return rows
