@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest import mock
 
-from astrolabe import atlas, dns, sources
+from astrolabe import atlas, cli, dns, sources
 from astrolabe.store import Store
 
 
@@ -84,6 +84,13 @@ class Registration(unittest.TestCase):
                 mock.patch.object(sources, "whois", ask):
             self.assertEqual(sources.registration(Store(":memory:"), "a.test"),
                              ("a.test", [("registrar", "Acme")]))
+
+
+class CommandLine(unittest.TestCase):
+    def test_no_arguments_opens_the_tui(self):
+        with mock.patch("astrolabe.tui.run") as run:
+            self.assertEqual(cli.main(["--db", ":memory:"]), 0)
+        self.assertIsNone(run.call_args.args[1])
 
 
 class Parsing(unittest.TestCase):

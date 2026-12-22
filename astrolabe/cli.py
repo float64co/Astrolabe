@@ -25,7 +25,8 @@ def parser():
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--db", help="database file (default: ~/.local/share/astrolabe)")
     p.add_argument("--refresh", action="store_true", help="ignore cached responses")
-    sub = p.add_subparsers(dest="command", required=True)
+    p.set_defaults(target=None)
+    sub = p.add_subparsers(dest="command", title="commands (default: tui)")
 
     sub.add_parser("look", help="explore a domain, IP or AS number").add_argument("target")
     sub.add_parser("subdomains", help="names seen in certificate logs").add_argument("domain")

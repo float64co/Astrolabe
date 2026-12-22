@@ -24,7 +24,8 @@ The link points at the project folder, so moving or deleting the folder breaks i
 
 Use it:
 
-    astrolabe tui example.com      # interactive; press ? for keys
+    astrolabe                      # interactive TUI; press ? for keys
+    astrolabe tui example.com      # the TUI, starting at a target
     astrolabe look 1.1.1.1         # also: a domain, or AS13335
     astrolabe subdomains example.com
 
