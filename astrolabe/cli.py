@@ -16,7 +16,11 @@ def paint(text):
 
 
 def print_rows(rows):
-    for text, _ in rows:
+    for text, link in rows:
+        if link and link[0] == "asncc":  # a TUI key; say how to get there
+            text = f"  neighbours by country: run `astrolabe AS{link[1]}`, then press o"
+        elif text == "  RPKI safety score" and link and link[0] == "score":
+            text = f"  RPKI safety score: run `astrolabe score AS{link[1]}`"
         print(paint(text[2:]) if text.startswith("# ") else text, flush=True)
 
 
