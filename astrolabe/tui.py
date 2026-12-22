@@ -1,0 +1,299 @@
+"""ncurses front end: follow links from page to page."""
+
+import curses
+import os
+import re
+
+from . import atlas, dns
+
+HELP = ("Enter follow  b back  g go  x AXFR  z saved  / filter  r refresh  ? help  q quit")
+HELP_PAGE = ("help", [(line, None) for line in (
+    "# Keys",
+    "  up/down, j/k     move",
+    "  PgUp/PgDn        move a screen",
+    "  left/right, h/l  scroll sideways",
+    "  Enter            follow the selected link (marked >)",
+    "  b, Backspace     back",
+    "  g                go to a domain, IP or AS number",
+    "  x                request a zone transfer (AXFR) for a domain",
+    "  z                review saved transfers",
+    "  /                filter the lines on this page (empty clears)",
+    "  r                reload from the sources, ignoring the cache",
+    "  q                quit",
+)])
+
+
+def split_title(title):
+    """(fixed words, the thing being looked at), e.g. ("domain ", "example.com")."""
+    found = re.fullmatch(r"(domain |ip |certificates for |AXFR |transfer #\d+: |(?=AS\d+$))(.+)", title)
+    return found.groups() if found else (title, "")
+
+
+def thumb(total, body, top):
+    """(offset, length) of the scrollbar within body rows, or None if all fits."""
+    if total <= body:
+        return None
+    size = max(1, body * body // total)
+    return round(top * (body - size) / (total - body)), size
+
+
+class View:
+    def __init__(self, node, page):
+        self.node, (self.title, self.rows) = node, page
+        self.filter, self.cursor, self.top, self.left = "", 0, 0, 0
+        self.cursor = next((i for i, (_, link) in enumerate(self.rows) if link), 0)
+
+    def visible(self):
+        needle = self.filter.lower()
+        return [r for r in self.rows if needle in r[0].lower()]
+
+
+class App:
+    def __init__(self, screen, store, start):
+        self.screen, self.store, self.status = screen, store, ""
+        self.history = [View(("zones", None), atlas.zones_page(store))]
+        self.accent = self.target = curses.A_BOLD
+        self.scroll = curses.A_NORMAL
+        self.brand, self.bar = curses.A_BOLD, curses.A_REVERSE  # without colour
+        self.box, self.field, self.button = curses.A_REVERSE, curses.A_NORMAL, curses.A_BOLD
+        if curses.has_colors():
+            curses.use_default_colors()
+            # colour 32 is the closest of the 256 to #088ce0
+            full = curses.COLORS >= 256
+            curses.init_pair(1, 32 if full else curses.COLOR_CYAN, -1)
+            self.accent |= curses.color_pair(1)
+            self.scroll = curses.color_pair(1)
+            curses.init_pair(6, 208 if full else curses.COLOR_YELLOW, -1)  # orange
+            self.target |= curses.color_pair(6)
+            # 231 and 16 are true white and black, which themes do not remap
+            white = 231 if full else curses.COLOR_WHITE
+            curses.init_pair(2, white, 16 if full else curses.COLOR_BLACK)
+            curses.init_pair(3, 32 if full else curses.COLOR_BLUE, white)
+            self.brand = curses.A_BOLD | curses.color_pair(2)
+            self.bar = curses.A_BOLD | curses.color_pair(3)
+            curses.init_pair(4, 16 if full else curses.COLOR_BLACK,
+                             252 if full else curses.COLOR_WHITE)
+            curses.init_pair(5, white, 32 if full else curses.COLOR_BLUE)
+            self.box, self.button = curses.color_pair(4), curses.color_pair(5)
+            self.field = curses.color_pair(2)  # white on black
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        if start:
+            self.open(start)
+
+    @property
+    def view(self):
+        return self.history[-1]
+
+    def put(self, y, x, text, attr=0):
+        height, width = self.screen.getmaxyx()
+        if 0 <= y < height and x < width:
+            try:
+                self.screen.addnstr(y, x, text, width - x, attr)
+            except curses.error:  # writing the bottom-right cell raises
+                pass
+
+    def draw(self, refresh=True):
+        self.screen.erase()
+        height, width = self.screen.getmaxyx()
+        view, rows = self.view, self.view.visible()
+        body = max(1, height - 4)
+        view.cursor = max(0, min(view.cursor, len(rows) - 1))
+        view.top = max(min(view.top, view.cursor), view.cursor - body + 1)
+        view.top = max(0, min(view.top, len(rows) - body))  # no gap after a resize
+        bar = thumb(len(rows), body, view.top)
+        if bar:
+            width -= 1  # keep the last column for the scrollbar
+        suffix = f"  [filter: {view.filter}]" if view.filter else ""
+        self.put(0, 0, " Astrolabe ".rjust(20).ljust(self.screen.getmaxyx()[1]), self.bar)
+        self.put(0, 0, " Float64 ", self.brand)
+        fixed, target = split_title(view.title)
+        self.put(1, 0, fixed, self.accent)
+        self.put(1, len(fixed), target, self.target)
+        self.put(1, len(fixed) + len(target), suffix, self.accent)
+        for y, (text, link) in enumerate(rows[view.top:view.top + body], start=2):
+            selected = view.top + y - 2 == view.cursor
+            heading = text.startswith("# ")
+            line = text[2:] if heading else ("> " if link else "  ") + text
+            attr = self.accent if heading else 0
+            if selected:
+                attr |= curses.A_REVERSE
+            shown = line[view.left:]
+            self.put(y, 0, (shown.ljust(width) if selected else shown)[:width], attr)
+        if bar:
+            for y in range(bar[1]):
+                self.put(2 + bar[0] + y, width, "│", self.scroll)
+        self.put(height - 2, 0, self.status, self.accent)
+        self.put(height - 1, 0, HELP, curses.A_DIM)
+        if refresh:
+            self.screen.refresh()
+
+    def busy(self, message):
+        self.status = f"{message} (Ctrl-C cancels)"
+        self.draw()
+
+    def open(self, node, replace=False):
+        self.busy(f"loading {node[1] or node[0]}...")
+        try:
+            view = View(node, atlas.page(self.store, node))
+        except KeyboardInterrupt:
+            self.status = "cancelled"
+            return
+        except (ValueError, KeyError, dns.DNSError) as exc:
+            self.status = atlas.clean(exc)
+            return
+        if replace:
+            self.history[-1] = view
+        else:
+            self.history.append(view)
+        self.status = ""
+
+    def ask(self, prompt, initial=""):
+        """Read one line at the bottom of the screen. Esc returns None."""
+        text = initial
+        while True:
+            height, width = self.screen.getmaxyx()
+            self.status = (prompt + text + "_")[-(width - 1):]
+            self.draw()
+            try:
+                key = self.screen.get_wch()
+            except KeyboardInterrupt:
+                key = "\x1b"
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                self.status = ""
+                return text.strip()
+            if key == "\x1b":
+                self.status = ""
+                return None
+            if key in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                text = text[:-1]
+            elif isinstance(key, str) and key.isprintable():
+                text += key
+
+    def dialog(self, title, prompt):
+        """A centred input box with OK and Cancel. Returns None if cancelled."""
+        text, focus = "", 0  # focus: 0 the input row, 1 OK, 2 Cancel
+        while True:
+            self.draw(refresh=False)
+            height, width = self.screen.getmaxyx()
+            w = min(width, max(50, width * 3 // 4))
+            h = min(height, 11)
+            x, y = (width - w) // 2, (height - h) // 2
+            inner, middle = max(0, w - 2), y + h // 2
+            self.put(y, x, "┌" + f" {title} ".center(inner, "─") + "┐", self.box)
+            for row in range(y + 1, y + h - 1):
+                self.put(row, x, "│" + " " * inner + "│", self.box)
+            self.put(y + h - 1, x, "└" + "─" * inner + "┘", self.box)
+            self.put(middle - 2, x + 3, prompt[:max(0, w - 6)], self.box)
+            size = max(1, w - 6)
+            shown = text[max(0, len(text) - size + 1):] + ("_" if focus == 0 else "")
+            self.put(middle, x + 3, shown.ljust(size), self.field)
+            left = x + max(1, (w - 20) // 2)
+            for number, (label, at) in enumerate((("[  OK  ]", 0), ("[ Cancel ]", 10)), start=1):
+                self.put(middle + 3, left + at, label,
+                         self.button if focus == number else self.box)
+            self.screen.refresh()
+
+            try:
+                key = self.screen.get_wch()
+            except KeyboardInterrupt:
+                return None
+            if key == "\x1b":
+                return None
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                return None if focus == 2 else text.strip()
+            if key in ("\t", curses.KEY_DOWN):
+                focus = (focus + 1) % 3
+            elif key in (curses.KEY_BTAB, curses.KEY_UP):
+                focus = (focus - 1) % 3
+            elif focus and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                focus = 3 - focus
+            elif key in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                text, focus = text[:-1], 0
+            elif isinstance(key, str) and key.isprintable():
+                text, focus = text + key, 0
+
+    def zone_transfer(self):
+        kind, value = self.view.node or (None, None)
+        zone = self.ask("AXFR zone (only where you have permission): ",
+                        value if kind in ("domain", "certs") else "")
+        if not zone:
+            return
+        log = []
+        try:
+            kind, zone = atlas.classify(zone)
+            if kind != "domain":
+                raise ValueError("a zone transfer needs a domain")
+            self.busy(f"requesting {zone}...")
+            saved = atlas.transfer(self.store, zone,
+                                   report=lambda s: (log.append(s), self.busy(s)))
+        except KeyboardInterrupt:
+            self.status = "cancelled"
+            return
+        except (ValueError, dns.DNSError) as exc:
+            self.status = atlas.clean(exc)
+            return
+        rows = [("# Results", None)] + [(f"  {s}", None) for s in log]
+        rows += [(f"  open transfer #{i}", ("zone", str(i))) for i in saved]
+        self.history.append(View(("domain", zone), (f"AXFR {zone}", rows)))
+        self.status = "done" if saved else "no server allowed the transfer"
+
+    def handle(self, key):
+        """Act on one key. Returns False to quit."""
+        view, rows = self.view, self.view.visible()
+        page = max(1, self.screen.getmaxyx()[0] - 5)
+        moves = {"j": 1, "k": -1, curses.KEY_DOWN: 1, curses.KEY_UP: -1,
+                 curses.KEY_NPAGE: page, curses.KEY_PPAGE: -page}
+        if key == "q":
+            return False
+        self.status = ""
+        if key in moves:
+            view.cursor += moves[key]
+        elif key in ("l", curses.KEY_RIGHT):
+            view.left += 10
+        elif key in ("h", curses.KEY_LEFT):
+            view.left = max(0, view.left - 10)
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            if rows and rows[view.cursor][1]:
+                self.open(rows[view.cursor][1])
+        elif key in ("b", "\x7f", "\b", curses.KEY_BACKSPACE):
+            if len(self.history) > 1:
+                self.history.pop()
+        elif key == "g":
+            target = self.dialog("Go to", "Enter a domain, IP address or AS number")
+            if target:
+                try:
+                    self.open(atlas.classify(target))
+                except ValueError as exc:
+                    self.status = atlas.clean(exc)
+        elif key == "x":
+            self.zone_transfer()
+        elif key == "z":
+            self.open(("zones", None))
+        elif key == "/":
+            text = self.ask("filter: ", view.filter)
+            if text is not None:
+                view.filter, view.cursor, view.top = text, 0, 0
+        elif key == "?":
+            self.history.append(View(None, HELP_PAGE))
+        elif key == "r" and view.node:
+            self.store.refresh, before = True, self.store.refresh
+            self.open(view.node, replace=True)
+            self.store.refresh = before
+        return True
+
+    def loop(self):
+        while True:
+            self.draw()
+            try:
+                if not self.handle(self.screen.get_wch()):
+                    return
+            except KeyboardInterrupt:
+                return
+
+
+def run(store, start=None):
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(lambda screen: App(screen, store, start).loop())

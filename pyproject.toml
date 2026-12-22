@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astrolabe"
+version = "0.0.1"
+authors = [{name = "Luke Brooks"}]
+license = {file = "LICENSE"}
+description = "An atlas of the internet, with a CLI and ncurses TUI"
+requires-python = ">=3.10"
+
+[project.scripts]
+astrolabe = "astrolabe.cli:main"
+
+[tool.setuptools]
+packages = ["astrolabe"]
