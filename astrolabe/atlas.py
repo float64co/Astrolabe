@@ -8,7 +8,7 @@ import ipaddress
 import re
 import time
 
-from . import dns, dnssec, mail, paths, report, score, sources, spf
+from . import asn, dns, dnssec, mail, paths, report, score, sources, spf
 from .base import Cancelled, Rows, clean, lookup, section, watching
 
 
@@ -148,37 +148,6 @@ def ip_page(store, ip):
     section(rows, "Routing security (RPKI)", security)
     section(rows, "Ownership (RDAP)", lambda: [
         (f"{k}: {v}", None) for k, v in sources.rdap_summary(sources.rdap(store, "ip", ip))])
-    return rows
-
-
-def asn_page(store, asn):
-    rows = Rows()
-
-    def overview():
-        data = sources.ripestat(store, "as-overview", f"AS{asn}")
-        yield f"holder: {data.get('holder') or 'unknown'}", None
-        yield f"announced: {'yes' if data.get('announced') else 'no'}", None
-
-    def neighbours():
-        data = sources.ripestat(store, "asn-neighbours", f"AS{asn}")
-        found = sorted(data.get("neighbours", []), key=lambda n: -n.get("power", 0))
-        # "left" sits before this AS on observed routes (usually upstream)
-        for n in found[:200]:
-            yield f"AS{n['asn']:<8} {n.get('type', '')}", ("asn", str(n["asn"]))
-        if len(found) > 200:
-            yield f"({len(found) - 200} more not shown)", None
-
-    def prefixes():
-        found = sources.ripestat(store, "announced-prefixes", f"AS{asn}").get("prefixes", [])
-        for p in found[:100]:
-            yield p["prefix"], ("rpki", f"{asn} {p['prefix']}")
-        if len(found) > 100:
-            yield f"({len(found) - 100} more not shown)", None
-
-    section(rows, "Overview", overview)
-    rows.add("  RPKI safety score", ("score", asn))
-    section(rows, "Neighbours (left is usually upstream)", neighbours)
-    section(rows, "Announced prefixes (follow one to check its RPKI)", prefixes)
     return rows
 
 
@@ -329,7 +298,8 @@ def axfr_page(store, zone):
 
 PAGES = {
     "domain": (domain_page, "domain {}"), "certs": (certs_page, "certificates for {}"),
-    "ip": (ip_page, "ip {}"), "asn": (asn_page, "AS{}"), "rpki": (rpki_page, "routing AS{}"),
+    "ip": (ip_page, "ip {}"), "asn": (asn.page, "AS{}"),
+    "asncc": (asn.country_page, "neighbours by country of AS{}"), "rpki": (rpki_page, "routing AS{}"),
     "email": (mail.page, "email {}"), "dnssec": (dnssec.page, "dnssec {}"),
     "traceroute": (paths.traceroute_page, "traceroute to {}"), "zones": (zones_page, "saved transfers"),
     "zone": (zone_page, "transfer #{}"), "nets": (nets_page, "hosts in transfer #{}"),

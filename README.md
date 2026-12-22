@@ -43,7 +43,9 @@ such as `--refresh` can go before it.
 
 In the TUI, these are links under "Explore" on a domain page. Pages fill in as
 sources answer, so you can read or move on while slow ones load. An IP page
-also checks its route with RPKI.
+also checks its route with RPKI. An AS page names each neighbour, groups them
+by which side of the network they are seen on, and draws their strength (on a
+square root scale). Press `o` to group them by country.
 
 ## Zone transfers (AXFR)
 
@@ -59,7 +61,7 @@ when you ask for it; browsing never triggers it.
 
 ## Notes
 
-- Sources: your DNS resolver, rdap.org (with WHOIS as a fallback), stat.ripe.net,
+- Sources: your DNS resolver, rdap.org (with WHOIS as a fallback), stat.ripe.net, ftp.ripe.net (the AS name list, about 6 MB, weekly),
   api.certspotter.com and crt.sh (often slow).
   They see what you look up.
 - If your resolver strips DNSSEC signatures, the DNSSEC page asks `1.1.1.1`.

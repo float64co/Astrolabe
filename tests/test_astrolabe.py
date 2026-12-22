@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from astrolabe import atlas, base, chain, cli, dns, dnssec, mail, paths, score, sources, spf, trace, verify
+from astrolabe import asn, asnames, atlas, base, chain, cli, dns, dnssec, mail, paths, score, sources, spf, trace, verify
 from astrolabe.store import Store
 
 
@@ -212,6 +212,36 @@ class Score(unittest.TestCase):
         self.assertIn("# Safety score: 50/100  (with INVALID routes)", [t for t, _ in rows])
         self.assertEqual(rows[-1][1], ("rpki", "64500 11.0.0.0/8"))
         self.assertEqual(len(score.sample(list(range(1000)), 200)), 200)
+
+
+class ASPages(unittest.TestCase):
+    NAMES = ("64500 EXAMPLE-AS - Example Networks, GB\n64501 TRANSIT Big Transit, Inc., US\n"
+             "64502 SMALL, DE\n")
+
+    def test_name_list(self):
+        names = asnames.parse(self.NAMES)
+        self.assertEqual(names[64500], ("Example Networks", "GB"))
+        self.assertEqual(names[64501], ("Big Transit, Inc.", "US"))
+        self.assertEqual(names[64502], ("SMALL", "DE"))
+
+    def test_headings_summary_and_countries(self):
+        def ripestat(store, call, resource, **params):
+            if call == "announced-prefixes":
+                return {"prefixes": [{"prefix": "10.0.0.0/8"}]}
+            return {"neighbours": [{"asn": 64501, "type": "left", "power": 900},
+                                   {"asn": 64502, "type": "right", "power": 2}]}
+
+        with mock.patch.object(sources, "ripestat", ripestat), \
+                mock.patch.object(asnames, "load", lambda store: asnames.parse(self.NAMES)):
+            text = [t for t, _ in asn.page(None, "64500")]
+            grouped = [t for t, _ in asn.country_page(None, "64500")]
+        self.assertTrue(text[0].startswith("# Example Networks"))
+        self.assertIn("2 neighbours, 1 announced prefixes", text[1])
+        self.assertIn("# Mostly upstream or peers (1)", text)
+        self.assertIn("# Mostly downstream (1)", text)
+        big = next(t for t in text if "Big Transit" in t)
+        self.assertEqual(big.count("█"), 8)
+        self.assertEqual(len([t for t in grouped if t.startswith("# ")]), 2)
 
 
 class Parsing(unittest.TestCase):

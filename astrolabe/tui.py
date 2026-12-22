@@ -21,6 +21,7 @@ HELP_PAGE = ("help", [(line, None) for line in (
     "  z                review saved transfers",
     "  s                search all saved transfers",
     "  c                compare the network path to two targets",
+    "  o                on an AS page, group neighbours by country (again to go back)",
     "  /                filter the lines on this page (empty clears)",
     "  r                reload from the sources, ignoring the cache",
     "  q                quit",
@@ -33,7 +34,7 @@ def split_title(title):
     """(fixed words, the thing being looked at), e.g. ("domain ", "example.com")."""
     found = re.fullmatch(r"(domain |ip |certificates for |AXFR |(?:hosts in )?transfer #\d+: |email |dnssec |"
                          r"traceroute to |routing |search: |overview of |SPF tree for |RPKI score for |"
-                         r"compare |(?=AS\d+$))(.+)", title)
+                         r"compare |neighbours by country of |(?=AS\d+$))(.+)", title)
     return found.groups() if found else (title, "")
 
 
@@ -325,6 +326,11 @@ class App:
             text = self.ask("search saved transfers: ")
             if text:
                 self.open(("search", text))
+        elif key == "o" and view.node and view.node[0] == "asn":
+            self.open(("asncc", view.node[1]))
+        elif key == "o" and view.node and view.node[0] == "asncc":
+            if len(self.history) > 1:
+                self.dropped.append(self.history.pop())
         elif key == "c":
             self.compare()
         elif key == "?":
